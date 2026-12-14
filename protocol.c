@@ -14,11 +14,11 @@
 #endif
 
 /* Paired link identifiers (override via `make CTRL_ID=... AUDIO_ID=... DISC=...` or Data Flash 0x0001FE00) */
-static uint8_t  s_ctrl_id[4]  = {
+static uint8_t  s_ctrl_id[4] __attribute__((aligned(4))) = {
     (uint8_t)(WS9523DL_CTRL_ID >> 24), (uint8_t)(WS9523DL_CTRL_ID >> 16),
     (uint8_t)(WS9523DL_CTRL_ID >> 8),  (uint8_t)(WS9523DL_CTRL_ID)
 };
-static uint8_t  s_audio_id[4] = {
+static uint8_t  s_audio_id[4] __attribute__((aligned(4))) = {
     (uint8_t)(WS9523DL_AUDIO_ID >> 24), (uint8_t)(WS9523DL_AUDIO_ID >> 16),
     (uint8_t)(WS9523DL_AUDIO_ID >> 8),  (uint8_t)(WS9523DL_AUDIO_ID)
 };
@@ -69,7 +69,7 @@ static bool          s_hop_pending    = false;
 static uint8_t       s_hop_code       = 0u;
 static uint32_t      s_hop_switch_us  = 0u;
 
-/* Feedback state machine: 0x00 -> 0x08 -> 0x18 <-> 0x38 */
+/* Return the most recently accepted audio header token in feedback bits 5:3. */
 static uint8_t       s_fb_state       = 0x00u;
 static uint8_t       s_fb_step        = 0u;
 
@@ -120,14 +120,10 @@ static void load_optional_data_flash_ids(void)
     if (disc_hi != (uint16_t)(~disc_chk)) {
         return;
     }
-    s_ctrl_id[0]  = (uint8_t)(c >> 24);
-    s_ctrl_id[1]  = (uint8_t)(c >> 16);
-    s_ctrl_id[2]  = (uint8_t)(c >> 8);
-    s_ctrl_id[3]  = (uint8_t)c;
-    s_audio_id[0] = (uint8_t)(a >> 24);
-    s_audio_id[1] = (uint8_t)(a >> 16);
-    s_audio_id[2] = (uint8_t)(a >> 8);
-    s_audio_id[3] = (uint8_t)a;
+    c = __builtin_bswap32(c);
+    a = __builtin_bswap32(a);
+    __builtin_memcpy(s_ctrl_id, &c, 4);
+    __builtin_memcpy(s_audio_id, &a, 4);
     s_disc = disc_hi;
 }
 
@@ -158,50 +154,92 @@ static bool is_valid_audio_header(const uint8_t pkt[208])
     return wis_check_air(pkt, 12u);
 }
 
-static bool is_zero20(const uint8_t *p)
+/* SWD one-shot. One aligned halfword: byte 6 in the upper byte,
+ * RR + 1 in the lower byte. Zero disarms, including on loss of sync. */
+volatile uint16_t feedback_pulse;
+
+/* Air bytes 4..23. Bank 0 is the live RSSI scan, 1 and 2 are SWD
+ * overrides, and bank 3 stays zero for the first five replies. */
+volatile uint8_t feedback_bank;
+volatile uint32_t feedback_table[4][5];
+
+/* Three fresh bad seconds per request. -1 discards the partial second
+ * after a request or carrier change, so the old CC cannot trigger a retry. */
+#define BAD_SECONDS 3
+static int8_t s_bad_seconds;
+static bool s_landing;
+
+static void change_channel(uint8_t cc)
 {
-    for (uint32_t i = 0u; i < 20u; i++) {
-        if (p[i] != 0u) {
-            return false;
-        }
-    }
-    return true;
+    s_stats.tuned_code = cc;
+    s_stats.hops_done++;
+    s_bad_seconds = -1;
+    /* Allow one escape from a silent landing. If we hop again while
+     * silent, playout has stopped and this exception cannot renew itself. */
+    s_landing = s_state == PROTO_STATE_TRACK && audio_i2s_is_streaming();
 }
 
-static void build_feedback_packet(uint8_t fb[24])
+void protocol_second(void)
 {
-    uint8_t state;
-    if (s_fb_step == 0u) {
-        state = 0x00u;
-    } else if (s_fb_step == 1u) {
-        state = 0x08u;
+    bool bad = audio_i2s_bad_window();
+    if (s_bad_seconds < 0) {
+        s_bad_seconds = 0;
+    } else if (bad && s_stats.last_mode == 0x77u &&
+               (s_landing || audio_i2s_is_streaming()) &&
+               !feedback_bank && !feedback_pulse) {
+        if (s_bad_seconds < BAD_SECONDS) ++s_bad_seconds;
     } else {
-        state = (s_fb_step & 1u) ? 0x38u : 0x18u;
+        s_bad_seconds = 0;
+        s_landing = false;
     }
-    /* Match stock subwoofer startup (presence-return-2): first 5 replies use 0x00 data bytes,
-     * then report uniform 0x48 across all 16 channels so soundbar does not artificially flee. */
-    uint8_t fill = (s_fb_step >= 5u) ? 0x48u : 0x00u;
-    s_fb_step  = (s_fb_step < 6u) ? (uint8_t)(s_fb_step + 1u) : 5u;
-    s_fb_state = state;
+}
 
-    for (uint32_t i = 0u; i < 24u; i++) {
-        fb[i] = (i >= 4u) ? fill : 0u;
+static void build_feedback_packet(uint32_t words[6], uint8_t cc, uint8_t ss)
+{
+    uint8_t state = s_fb_state;
+    /* Count startup tables independently of the token, which can repeat. */
+    uint8_t step = s_fb_step;
+    if (step < 5u) s_fb_step++;
+    uint8_t bank = (step < 5u) ? 3u : (feedback_bank & 3u);
+    words[0] = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+        words[i + 1] = feedback_table[bank][i];
     }
+    uint8_t *fb = (uint8_t *)words;
+    uint16_t pulse = feedback_pulse;
     fb[6] = 0u;
+    /* Piggyback on an ordinary reply. A manual command always wins. */
+    if ((uint8_t)pulse == s_stats.last_adv_rr + 1u && step >= 5u) {
+        fb[6] = (uint8_t)(pulse >> 8);
+        feedback_pulse = 0u;  /* Consume once before TX. No automatic retry. */
+        s_bad_seconds = -1;
+        s_landing = false;
+    } else if (s_bad_seconds == BAD_SECONDS && !pulse && bank == 0u &&
+               cc == s_stats.tuned_code && ss < 16u && !s_hop_pending &&
+               s_stats.last_mode == 0x77u && !audio_i2s_get_test_tone() &&
+               (s_landing || audio_i2s_is_streaming())) {
+        fb[6] = 0x10u;
+        s_stats.auto_requests++;
+        s_bad_seconds = -1;
+        s_landing = false;
+    }
     fb[7] = state;
 
     uint16_t crc = wis_crc16_air(fb, 24u);
     fb[20] = (uint8_t)(crc >> 8);
     fb[21] = (uint8_t)(crc & 0xFFu);
-    s_stats.fb_state = state;
 }
 
 static void enter_search_mode(uint32_t now_us)
 {
     s_state       = PROTO_STATE_SEARCH;
+    s_landing     = false;
+    s_bad_seconds = -1;
     s_hop_pending = false;
     s_have_pkt_a  = false;
+    feedback_pulse = 0u;
     s_fb_step     = 0u;
+    s_fb_state    = 0u;
     uint8_t code  = s_search_codes[s_search_idx];
     a7137_tune_code(code);
     s_stats.tuned_code = code;
@@ -216,8 +254,15 @@ static void enter_track_wait_pkt_a(uint32_t slot_origin_us)
     s_have_pkt_a     = false;
     s_slot_had_hdr   = false;
     s_slot_origin_us = slot_origin_us;
-    s_stats.tuned_code = a7137_get_tuned_code();
     a7137_start_rx_audio208();
+}
+
+/* The logical audio tuning is stable across a temporary control visit. */
+static void return_to_audio(void)
+{
+    if (a7137_get_tuned_code() != s_stats.tuned_code) {
+        a7137_tune_code(s_stats.tuned_code);
+    }
 }
 
 /* Process a potential 8-byte Advertisement after WTR fell low in CTRL8 mode.
@@ -226,7 +271,6 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
 {
     uint8_t adv[8];
     a7137_read_fifo8(adv);
-    uint8_t rssi = a7137_read_rssi();
 
     if (adv[0] != 0x00u ||
         (((uint16_t)adv[2] << 8) | adv[3]) != s_disc ||
@@ -236,7 +280,6 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
     }
 
     if (!wis_check_air(adv, 8u)) {
-        s_stats.adv_bad_crc++;
         return false;
     }
 
@@ -248,20 +291,22 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
         return false;
     }
 
+    /* Leave time for TX and retuning even if the foreground loop ran late. */
+    if (rr != s_stats.tuned_code && t_wtr_fall_us - s_slot_origin_us > 4410u) {
+        return false;
+    }
+
     s_stats.adv_ok++;
-    s_stats.last_adv_cc = cc;
     s_stats.last_adv_rr = rr;
-    s_stats.last_adv_ss = ss;
-    s_stats.rssi_by_k[a7137_code_to_k(rr)] = rssi;
 
     s_link_alive    = true;
     s_last_rf_ok_us = t_wtr_fall_us;
 
     /* Build and transmit 24-byte Feedback reply at t_wtr_fall + 142 us
      * (accounts for ~4 us poll + ~2 us SPI strobe + 90 us A7137 PDL/TDL => preamble at T_adv + ~302 us) */
-    uint8_t fb[24];
-    build_feedback_packet(fb);
-    if (a7137_tx_feedback24_at(fb, t_wtr_fall_us + 142u)) {
+    uint32_t fb[6];
+    build_feedback_packet(fb, cc, ss);
+    if (a7137_tx_feedback24_at((const uint8_t *)fb, t_wtr_fall_us + 142u)) {
         s_stats.fb_tx_ok++;
     }
 
@@ -272,45 +317,28 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
      * = (T_adv_pre - 4298 us) + 5000 us. */
     uint32_t next_slot_us = t_adv_pre_us + 702u;
 
-    /* Channel field CC == 0x00 is the pre-connection state: stay on RR (virtual-subwoofer.md) */
-    uint8_t cur_code = a7137_get_tuned_code();
-    if (s_state == PROTO_STATE_SEARCH) {
-        if (cc != 0x00u && cc != cur_code) {
-            a7137_tune_code(cc);
-            s_stats.hops_done++;
-        }
-        /* Prioritize this carrier first if we ever re-enter search */
-        for (uint8_t i = 0u; i < 15u; i++) {
-            if (s_search_codes[i] == a7137_get_tuned_code()) {
-                s_search_idx = i;
-                break;
-            }
-        }
-        s_hop_pending = false;
-        s_last_hdr_us = board_micros(); /* Give 180 ms window for soundbar audio to start */
-        enter_track_wait_pkt_a(next_slot_us);
-    } else {
-        /* Already in PROTO_STATE_TRACK */
-        if (cc == 0x00u || cc == cur_code) {
-            s_hop_pending = false;
-            enter_track_wait_pkt_a(next_slot_us);
+    /* Compare CC to the audio carrier across visits and tune
+     * only once, including when a visited beacon announces its own code. */
+    bool searching = s_state == PROTO_STATE_SEARCH;
+    uint8_t countdown = ss >> 4;
+    s_hop_pending = false;
+    if (cc && cc != s_stats.tuned_code) {
+        if (searching || !countdown) {
+            change_channel(cc);
         } else {
-            uint8_t countdown = (uint8_t)(ss >> 4);
-            if (countdown == 0u) {
-                /* Audio already moving/moved: hop immediately before next_slot_us */
-                a7137_tune_code(cc);
-                s_stats.hops_done++;
-                s_hop_pending = false;
-                enter_track_wait_pkt_a(next_slot_us);
-            } else {
-                s_hop_pending   = true;
-                s_hop_code      = cc;
-                s_hop_switch_us = t_adv_pre_us + (uint32_t)countdown * 5000u - 1500u;
-                enter_track_wait_pkt_a(next_slot_us);
-            }
+            s_hop_pending = true;
+            s_hop_code = cc;
+            s_hop_switch_us = t_adv_pre_us + (uint32_t)countdown * 5000u - 1500u;
         }
     }
-
+    return_to_audio();
+    if (searching) {
+        for (uint8_t i = 0u; i < 15u; i++) {
+            if (s_search_codes[i] == s_stats.tuned_code) s_search_idx = i;
+        }
+        s_last_hdr_us = board_micros();
+    }
+    enter_track_wait_pkt_a(next_slot_us);
     return true;
 }
 
@@ -353,7 +381,6 @@ static void commit_audio_group(const uint8_t pkt_a[208], const uint8_t *pkt_b)
     /* Without Packet B and without a clean 4/4 Packet A repeat, zero 2-copy samples exist;
      * reject upfront so a false-CRC corrupted header cannot disturb timeline state. */
     if (!use_b && a_rep_cnt < 4u) {
-        s_stats.hdr_bad++;
         return;
     }
 
@@ -398,7 +425,6 @@ static void commit_audio_group(const uint8_t pkt_a[208], const uint8_t *pkt_b)
              * Re-anchor only when 3 consecutive packets confirm the soundbar restarted its TX counter. */
             s_grid_mismatch++;
             if (s_grid_mismatch < 3u) {
-                s_stats.hdr_bad++;
                 return;
             }
             s_grid_mismatch = 0u;
@@ -413,8 +439,10 @@ static void commit_audio_group(const uint8_t pkt_a[208], const uint8_t *pkt_b)
     if (use_b) {
         s_stats.data_b_ok++;
     }
-    s_stats.last_counter = counter;
     s_stats.last_mode    = mode;
+    /* Only acknowledge checked A headers that passed the timeline checks.
+     * Hold the previous token on loss. Byte 10 is the separate PCM phase. */
+    if (pkt_a[11] < 8u) s_fb_state = (uint8_t)(pkt_a[11] << 3);
 
     /* Note: Do NOT mute DAC output on mode == 0x00000088!
      * Live hardware transmits active 24-bit music waveforms inside 0x00000088 headers,
@@ -465,9 +493,6 @@ static void commit_audio_group(const uint8_t pkt_a[208], const uint8_t *pkt_b)
 
 void protocol_init(void)
 {
-    for (uint32_t k = 0u; k < 16u; k++) {
-        s_stats.rssi_by_k[k] = 0u;
-    }
     load_optional_data_flash_ids();
     (void)a7137_init(s_ctrl_id, s_audio_id);
     enter_search_mode(board_micros());
@@ -484,7 +509,7 @@ void protocol_poll(void)
         audio_i2s_stop_stream();
     }
 
-    /* Update status LED on P1.2 (Pin 45): solid ON when linked, 2 Hz blink while searching */
+    /* P1.2 status output stays high when linked and toggles at ~2 Hz otherwise. */
     if (s_link_alive) {
         PIN_STATUS_LED = 1u;
     } else {
@@ -517,8 +542,7 @@ void protocol_poll(void)
     /* Check scheduled channel hop in quiet inter-packet guard interval */
     if (s_hop_pending && (int32_t)(now - s_hop_switch_us) >= 0) {
         a7137_tune_code(s_hop_code);
-        s_stats.tuned_code = s_hop_code;
-        s_stats.hops_done++;
+        change_channel(s_hop_code);
         s_hop_pending = false;
         if (s_have_pkt_a) {
             commit_audio_group(s_pkt_a, 0);
@@ -573,16 +597,44 @@ void protocol_poll(void)
                     s_track_sub      = TRACK_WAIT_PKT_B;
                     return;
                 } else if (s_have_pkt_a && (int32_t)(t_pre - s_slot_origin_us) < 1600) {
-                    /* Data-only 208-byte packet (Packet B, including all-zero silent Packet B!) */
+                    /* Each 5 ms audio slot advances the beacon code by one.
+                     * Visit all 16 codes after B for background RSSI.
+                     * Anchor to a recent checked beacon and skip pending hops. */
+                    uint32_t dt = s_slot_origin_us - s_last_adv_pre_us;
+                    if (!s_hop_pending && dt < 80000u &&
+                        t_pre - s_slot_origin_us - 900u < 250u) {
+                        uint32_t rr = s_stats.last_adv_rr + 1u;
+                        while (dt >= 5000u) {
+                            dt -= 5000u;
+                            rr++;
+                        }
+                        rr &= 15u;
+                        if (dt - 450u < 600u && rr != s_stats.tuned_code) {
+                            a7137_tune_code((uint8_t)rr);
+                        }
+                    }
                     a7137_start_rx_ctrl8();
                     s_track_sub = TRACK_CTRL_WIN;
+                    uint32_t armed = board_micros();
                     commit_audio_group(s_pkt_a, s_rx_buf);
+                    /* Measure background before the beacon at +4298 us.
+                     * A7137 Fig 17.3 requires at least 140 us in RX. */
+                    uint32_t now_rx = board_micros();
+                    uint8_t code = a7137_get_tuned_code();
+                    if (now_rx - armed >= 140u && now_rx - s_slot_origin_us < 4000u) {
+                        /* Air offset (6 + code) XOR 3, relative to byte 4. */
+                        ((volatile uint8_t *)feedback_table[0])[(2u + code) ^ 3u] = a7137_read_rssi();
+                    }
+                    /* Only extend a nonstandard scan visit for its armed RR.
+                     * Control timeout and the late-reply cutoff still apply. */
+                    if ((code & 3u) != 3u && code != s_stats.tuned_code &&
+                        (uint8_t)feedback_pulse != code + 1u) {
+                        return_to_audio();
+                        a7137_start_rx_ctrl8();
+                    }
                     s_have_pkt_a = false;
                     return;
                 } else {
-                    if (is_zero20(&s_rx_buf[12])) {
-                        s_stats.hdr_bad++;
-                    }
                     if (!fast_rearm) {
                         a7137_rearm_rx_audio208();
                     }
@@ -633,6 +685,7 @@ void protocol_poll(void)
 
     if ((int32_t)(now - s_slot_origin_us) >= 4620) {
         /* Switch back to AUDIO208 RX 380 us ahead of the next 5.000 ms Audio Header */
+        return_to_audio();
         enter_track_wait_pkt_a(s_slot_origin_us + 5000u);
     }
 }
@@ -641,6 +694,5 @@ const proto_stats_t *protocol_get_stats(void)
 {
     s_stats.state      = s_state;
     s_stats.link_alive = s_link_alive;
-    s_stats.tuned_code = a7137_get_tuned_code();
     return &s_stats;
 }

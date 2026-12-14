@@ -15,6 +15,7 @@ typedef struct {
     uint32_t interp_samples;
     uint32_t starved_samples;
     uint32_t spi_overruns;
+    uint32_t spike_rejects;
     uint32_t reanchors;
     int32_t  last_lead;
     int32_t  last_out24;
@@ -42,6 +43,7 @@ void audio_i2s_toggle_test_tone(void);
 bool audio_i2s_get_test_tone(void);
 
 int32_t audio_i2s_get_play_idx(void);
+bool audio_i2s_bad_window(void);
 void audio_i2s_get_stats(audio_stats_t *out);
 
 #endif /* WS9523DL_AUDIO_I2S_H */

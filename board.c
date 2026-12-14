@@ -4,7 +4,6 @@
 static uint8_t s_clock_profile = CLOCK_PROFILE_30M72_3M072;
 static uint32_t s_hclk_hz = 30720000u;
 static uint32_t s_mclk_hz = 3072000u;
-static uint16_t s_p2_p1_continuity = 0u;
 
 static uint32_t s_last_hw24 = 0u;
 static uint32_t s_us32 = 0u;
@@ -22,32 +21,6 @@ static void wait_clk_ready(uint32_t mask)
             return;
         }
     }
-}
-
-/* Probe whether any of Wisvation's PWM pins P2.0/P2.3/P2.7 are tied on the module PCB
- * to P1.4..P1.7, using quasi-bidirectional open-drain pull-downs before enabling push-pull outputs. */
-static uint16_t probe_p2_p1_continuity(void)
-{
-    static const uint8_t masks[3] = {1u << 0, 1u << 3, 1u << 7};
-    uint16_t mask = 0u;
-
-    P1->PMD |= 0xFF00u; /* P1.4..P1.7 quasi-bidirectional */
-    P1->DOUT |= 0xF0u;
-    P2->PMD |= (3u << 0) | (3u << 6) | (3u << 14);
-    P2->DOUT |= 0x89u;
-    for (volatile uint32_t d = 0; d < 24u; d++) { __NOP(); }
-
-    uint32_t base_p1 = (P1->PIN >> 4) & 0x0Fu;
-    for (uint32_t i = 0u; i < 3u; i++) {
-        P2->DOUT &= ~masks[i];
-        for (volatile uint32_t d = 0; d < 24u; d++) { __NOP(); }
-        uint32_t pulled = (base_p1 & ~((P1->PIN >> 4) & 0x0Fu)) & 0x0Fu;
-        mask |= (uint16_t)(pulled << (i * 4u));
-        P2->DOUT |= masks[i];
-    }
-    /* Leave P2.0, P2.3, P2.7 as high-impedance inputs */
-    P2->PMD &= ~((3u << 0) | (3u << 6) | (3u << 14));
-    return mask;
 }
 
 /* Start PWM2 (MCLK on P4.2), PWM3 (8.000 kHz LRCK on P2.3 -> P1.4), and PWM0 (internal
@@ -143,7 +116,6 @@ void board_set_clock_profile(uint8_t profile)
 uint8_t board_get_clock_profile(void)     { return s_clock_profile; }
 uint32_t board_get_hclk_hz(void)          { return s_hclk_hz; }
 uint32_t board_get_mclk_hz(void)          { return s_mclk_hz; }
-uint16_t board_get_p2_p1_continuity(void) { return s_p2_p1_continuity; }
 
 void board_init(void)
 {
@@ -177,15 +149,15 @@ void board_init(void)
                    CLK_CLKSEL1_PWM23_S_HCLK;
     CLK->CLKDIV &= ~CLK_CLKDIV_UART_N_Msk;
 
-    /* Run P2 -> P1 continuity probe BEFORE driving push-pull outputs */
+    /* Keep the former probe pins high-impedance before enabling PWM3. */
     SYS->P2_MFP = 0u;
-    s_p2_p1_continuity = probe_p2_p1_continuity();
+    P2->PMD &= ~((3u << 0) | (3u << 6) | (3u << 14));
 
     /* Configure safe initial GPIO states:
      * - P0.4 (A7137 SCS) = HIGH output
      * - P0.2 / P4.4 (A7137 GIO2 candidates) = input
      * - P1.4 (I2S LRCK, shorted on PCB to P2.3/PWM3) = high-Z input
-     * - P1.2 (LED) = LOW output
+     * - P1.2 (status) = LOW output
      * - P3.2 (PAIR KEY) = quasi-bidirectional with pull-up */
     PIN_A7137_SCS = 1u;
     gpio_set_mode(P0, 4u, GPIO_PMD_OUTPUT);
@@ -324,8 +296,9 @@ static void uart_put_u32(uint32_t v)
     char buf[10];
     uint32_t i = 0u;
     do {
-        buf[i++] = (char)((uint32_t)'0' + (v % 10u));
-        v /= 10u;
+        uint32_t q = v / 10u;
+        buf[i++] = (char)('0' + v - q * 10u);
+        v = q;
     } while (v > 0u);
     while (i > 0u) {
         uart_putc(buf[--i]);
@@ -358,16 +331,13 @@ void uart_printf(const char *fmt, ...)
         }
         if (sp == 's') {
             uart_puts(va_arg(ap, const char *));
-        } else if (sp == 'u') {
-            uart_put_u32(va_arg(ap, uint32_t));
-        } else if (sp == 'd') {
-            int32_t iv = va_arg(ap, int32_t);
-            if (iv < 0) {
+        } else if (sp == 'u' || sp == 'd') {
+            uint32_t value = sp == 'd' ? (uint32_t)va_arg(ap, int32_t) : va_arg(ap, uint32_t);
+            if (sp == 'd' && (int32_t)value < 0) {
                 uart_putc('-');
-                uart_put_u32((uint32_t)(-(iv + 1)) + 1u);
-            } else {
-                uart_put_u32((uint32_t)iv);
+                value = 0u - value;
             }
+            uart_put_u32(value);
         } else if (sp == 'x') {
             uart_put_hex(va_arg(ap, uint32_t), 2u);
         } else if (sp == 'h') {

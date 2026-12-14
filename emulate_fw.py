@@ -4,7 +4,7 @@
 Loads the raw Cortex-M0 binary into libm052_sim (.dylib / .so: cycle-accurate ARMv6-M +
 M052LBN peripherals + virtual A7137 2 Mbps FSK radio + virtual ES7144S 24-bit I2S DAC)
 and verifies:
-  1. Boot, P2->P1 pin probe, GIO2 auto-detect, 16-channel A7137 VCO/IF calibration,
+  1. Boot, GIO2 auto-detect, 16-channel A7137 VCO/IF calibration,
      runtime ES7144S MCLK ratio switching (384x / 640x / 128x @ 30.72 MHz), and 24-bit test tone.
   2. Cold-search acquisition, 302 us 24-byte Feedback replies, N=3 countdown channel hop
      (2469.5 -> 2479.5 MHz), bit-exact 0-LSB 24-bit passthrough on both -90.3 dBFS quiet bass
@@ -16,16 +16,31 @@ and verifies:
      24-bit match against two-copy reference reconstruction when local fixtures are present.
   5. Pop-immunity fault injection: 0 dBFS single-copy payload spike, all-zero false Packet B,
      CRC-aliased header counter bit-flip, and 15 ms mid-peak RF dropout recovery.
+  6. Host feedback staging, activation, on-air layout, CRC, timing and restoration.
+  7. Isolated Packet A recovery across all eight interleaver phases.
+  8. Matching high-bit errors in both PCM copies and a sustained change control.
+  9. Cumulative UART spike rejects, independent of ordinary interpolation.
+ 10. Matching corruptions adjacent to missing de-interleaved samples.
+ 11. Three-bit audio header echo, repeated tokens, CRC errors and wraparound.
+ 12. Scheduled off-channel replies, invalid or missing beacons and return timing.
+ 13. Background RSSI across 16 codes with a temporary host override.
+ 14. Single byte-6 pulses on 01–0F, bad beacon rejection and uninterrupted audio.
+ 15. Sustained starvation, recovery, ignored request and a silent landing.
+ 16. Inhibit automatic requests in mode 0x88 or under a table override.
 """
 
 import ctypes
 import json
 import math
+import os
 from pathlib import Path
+from unittest import SkipTest
 import sys
 
 FW_DIR = Path(__file__).resolve().parent
 REPO_ROOT = FW_DIR.parent.parent
+CAPTURES = Path(os.environ.get("WS9523DL_CAPTURES",
+                               REPO_ROOT / "subwoofer/analysis/evidence/sdr-2026-11-06"))
 SDR_TOOLS_DIR = REPO_ROOT / "tools" / "sdr"
 if SDR_TOOLS_DIR.is_dir():
     sys.path.insert(0, str(SDR_TOOLS_DIR))
@@ -212,7 +227,7 @@ def test_boot_clocks_and_test_tone():
 
     # Exercise live clock switching ('c' cycles 30.72M/3.072M -> 30.72M/5.12M -> 30.72M/1.024M -> 30.72M/3.072M)
     assert sim.lib.sim_get_hclk_step_ticks() == 125  # 30.72 MHz (3.072 MHz 384x MCLK!)
-    assert "P21=0x0010" in log, log
+    assert "HCLK=30720000 MCLK=3072000" in log, log
     sim.lib.sim_send_uart_char(ord("c"))
     sim.run_until(18_000)
     assert "MCLK=5120000" in sim.uart_log()
@@ -259,7 +274,7 @@ def test_quiet_24bit_bass_hop_and_mute():
     rel = (c0 // 16000) % 8
 
     # Slots 0..27 (140 ms total):
-    # - At slot 7 + 4,298 us (t_slot0 + 39,298 us): soundbar advertises hop to 0x0F (2479.5 MHz)
+    # - At slot 7 + 4,298 us (t_slot0 + 39,298 us): 40 ms after RR=07 the beacon is on RR=0F. It announces a hop to 0x0F (2479.5 MHz)
     #   with countdown N = 3 (SS = 0x35)!
     #   Per wireless-protocol.md:
     #     Last old-channel (0x07) header  = T_adv + 5*3 - 4.298 ms = slot 10
@@ -282,7 +297,7 @@ def test_quiet_24bit_bass_hop_and_mute():
         sim.schedule_rf(t_a + 1005, ch_code, AUDIO_SYNC_ID, pkt_b, rssi=0xA6)
 
         if n == 7:
-            sim.schedule_rf(t_adv_hop, 0x07, CTRL_SYNC_ID, build_advertisement(0x0F, 0x07, 0x35), rssi=0xA8)
+            sim.schedule_rf(t_adv_hop, 0x0F, CTRL_SYNC_ID, build_advertisement(0x0F, 0x0F, 0x35), rssi=0xA8)
         if n == 23:
             # Next 80 ms beacon on new carrier 0x0F
             sim.schedule_rf(t_a + 4298, 0x0F, CTRL_SYNC_ID, build_advertisement(0x0F, 0x0F, 0x05), rssi=0xAC)
@@ -293,7 +308,7 @@ def test_quiet_24bit_bass_hop_and_mute():
 
     sim.run_until(t_slot0 + 44 * 5000)
     assert sim.lib.sim_get_i2s_format_errors() == 0
-    assert sim.lib.sim_get_led_pin() == 1, "Status LED should be solid ON while linked"
+    assert sim.lib.sim_get_led_pin() == 1, "P1.2 status output should be high while linked"
     assert sim.lib.sim_get_tuned_chn() == code_to_chn(0x0F), "Radio did not hop to 2479.5 MHz (0x0F)"
 
     # 1. Check all 4 transmitted 24-byte Feedback packets
@@ -301,15 +316,15 @@ def test_quiet_24bit_bass_hop_and_mute():
     assert len(txs) == 4, f"Expected 4 feedback replies, got {len(txs)}"
     expected_adv_times = [t_adv0, t_adv_hop, t_slot0 + 23 * 5000 + 4298, t_adv_tail]
     for idx, (tx, t_adv) in enumerate(zip(txs, expected_adv_times)):
+        assert tx["chn"] == code_to_chn(7 if idx == 0 else 15)
         delay_us = tx["preamble_us"] - t_adv
         assert 295 <= delay_us <= 310, f"Reply {idx} delay {delay_us} us outside 295..310 us!"
         assert tx["sync_id"] == CTRL_SYNC_ID and len(tx["payload"]) == 24
         fb = tx["payload"]
         assert verify_feedback_packet(fb), f"Invalid feedback reply {idx}: {fb.hex()}"
     assert txs[0]["payload"] == bytes.fromhex("00000000000000000000000000000000000000004e1f0000")
-    assert txs[1]["payload"] == bytes.fromhex("0000000000000008000000000000000000000000e0130000")
-    assert txs[2]["payload"] == bytes.fromhex("0000000000000018000000000000000000000000bc0b0000")
-    assert txs[3]["payload"] == bytes.fromhex("0000000000000038000000000000000000000000043b0000")
+    # Last accepted groups 7, 23 and 27 carry tokens 7, 7 and 3.
+    assert [tx["payload"][7] for tx in txs] == [0, 0x38, 0x38, 0x18]
 
     # 2. Verify BIT-EXACT 0-LSB 24-bit passthrough across -90.3 dBFS quiet bass,
     #    the N=3 channel hop (S=440), +-62,000 loud kicks, AND 0x00000088 packets (idx 776..1020)!
@@ -339,13 +354,9 @@ def test_quiet_24bit_bass_hop_and_mute():
 
 
 def test_real_pluto_capture_fast_handoff_3():
-    capture_path = (
-        REPO_ROOT
-        / "subwoofer/analysis/evidence/sdr-2026-11-06/fast-handoff-3/packets.jsonl"
-    )
+    capture_path = CAPTURES / "fast-handoff-3/packets.jsonl"
     if not capture_path.exists():
-        print("[SKIP] Scenario 3: fast-handoff-3/packets.jsonl not present")
-        return
+        raise SkipTest("Scenario 3: fast-handoff-3/packets.jsonl not present")
 
     # Load real captured countdown=7 handoff window (2479.5 MHz -> 2469.5 MHz, ss 10.50M..10.96M)
     raw_pkts = []
@@ -399,13 +410,9 @@ def test_real_pluto_capture_fast_handoff_3():
 
 
 def test_real_pluto_kick_dropout_24bit():
-    frames_path = (
-        REPO_ROOT
-        / "subwoofer/analysis/evidence/sdr-2026-11-06/kick-dropout-1/frames.json"
-    )
+    frames_path = CAPTURES / "kick-dropout-1/frames.json"
     if not frames_path.exists():
-        print("[SKIP] Scenario 4: kick-dropout-1/frames.json not present")
-        return
+        raise SkipTest("Scenario 4: kick-dropout-1/frames.json not present")
 
     all_frames = [
         f for f in json.loads(frames_path.read_text())["frames"]
@@ -584,13 +591,445 @@ def test_rf_pop_and_dropout_immunity():
     )
 
 
+def test_swd_feedback():
+    from feedback import encode, symbols
+    bank, base = symbols()
+    sim = FirmwareSim()
+    write = sim.lib.sim_write_sram
+    write.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+    write.restype = ctypes.c_int
+    first = bytes(range(16))
+    second = bytes(range(240, 256))
+    default = bytes(16)  # No audio slots for background samples in this scenario.
+    expected = [bytes(16)] * 5 + [default, first, first, second, default]
+    delays = []
+    for i, vector in enumerate(expected):
+        t = 20000 + i * 80000
+        sim.schedule_rf(t, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+        sim.run_until(t - 1000)
+        if i == 6:
+            assert write(base + 20, encode(first), 20) == 0
+            assert write(bank, bytes([1]), 1) == 0
+        if i == 7:
+            assert write(base + 40, encode(second), 20) == 0
+        if i == 8:
+            assert write(bank, bytes([2]), 1) == 0
+        if i == 9:
+            assert write(bank, bytes([0]), 1) == 0
+        sim.run_until(t + 1000)
+        packets = sim.rf_tx_packets()
+        assert len(packets) == i + 1
+        pkt = packets[-1]
+        fb = pkt["payload"]
+        assert verify_feedback_packet(fb)
+        assert fb[7] == 0  # No audio token has arrived during this mailbox test.
+        assert bytes(fb[(6+k) ^ 3] for k in range(16)) == vector
+        delays.append(pkt["preamble_us"] - t)
+    print("Feedback delays (us)", delays)
+    assert all(295 <= d <= 310 for d in delays)
+    print("[PASS] Scenario 6: SWD staging, bank switching, table order, CRC and restore")
+
+
+def test_isolated_recovery():
+    # One A-only fragment inside a 55 ms hole. Its four repeated samples
+    # are eight positions apart, beyond the four-sample interpolation limit.
+    for phase in range(8):
+        sim = FirmwareSim()
+        sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+        for n in range(40):
+            t = 20702 + n * 5000
+            if n in (15, 31):
+                sim.schedule_rf(t + 4298, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+            if 10 <= n <= 20 and n != 16:
+                continue
+            a, b = build_audio_pair(n * 40, 0x20000000 + n * 80000, (n * 5 + phase) % 8,
+                                    0x88, lambda i: round(60000 * math.sin(2 * math.pi * 75 * i / 8000)))
+            sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
+            if n != 16:
+                sim.schedule_rf(t + 1005, 7, AUDIO_SYNC_ID, b)
+        sim.run_until(225000)
+        assert not sim.lib.sim_get_i2s_format_errors()
+        left, right = sim.i2s_samples()
+        for samples in (left, right):
+            assert max(map(abs, samples[400:600])) > 59000
+            assert not any(samples[780:1040]), phase
+            assert max(map(abs, samples[1250:1500])) > 59000
+    print("[PASS] Scenario 7: Isolated returns during starvation in all eight phases")
+
+
+def test_matching_spikes():
+    # A and B have identical bad 24-bit values at w20. All repeat checks pass.
+    def run(mask, sustained=False):
+        sim = FirmwareSim()
+        sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+        mid = sample_index(8 * 40, 0, 20)
+
+        def tone(i):
+            if sustained and mid <= i < mid + 6:
+                return 2000000
+            return round(53000 * math.sin(2 * math.pi * 71 * i / 8000))
+
+        for n in range(24):
+            t = 20702 + n * 5000
+            a, b = build_audio_pair(n * 40, 0x20000000 + n * 80000, n * 5 % 8, 0x88, tone)
+            if n == 8:
+                a, b = bytearray(a), bytearray(b)
+                a[32 + 4 * 20 + 1] ^= mask
+                b[4 * (20 - 4) + 1] ^= mask
+            sim.schedule_rf(t, 7, AUDIO_SYNC_ID, bytes(a))
+            sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, bytes(b))
+        sim.run_until(140000)
+        assert not sim.lib.sim_get_i2s_format_errors()
+        return sim.i2s_samples()[0]
+
+    clean = run(0)
+    for mask in (0x80, 0x40, 0x20, 0x10):
+        y = run(mask)
+        assert len(y) == len(clean)
+        assert max(abs(v - ref) for v, ref in zip(y, clean)) < 100
+        assert sum(v != ref for v, ref in zip(y, clean)) <= 1
+    assert run(0, True).count(2000000) == 6
+    print("[PASS] Scenario 8: Correlated high-bit spikes bridged, sustained step preserved")
+
+
+def test_spike_counter():
+    sim = FirmwareSim()
+    sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+    for n in range(36):
+        t = 20702 + n * 5000
+        a, b = build_audio_pair(n * 40, 0x20000000 + n * 80000, n * 5 % 8,
+                                0x88, lambda i: round(53000 * math.sin(2 * math.pi * 71 * i / 8000)))
+        # A-only corruption creates a normal hole. Two later matching corruptions
+        # reach the guard. A repeated status read must preserve the count.
+        if n in (3, 12, 21):
+            a, b = bytearray(a), bytearray(b)
+            mask = 0x40 if n == 21 else 0x80
+            a[32 + 4 * 20 + 1] ^= mask
+            if n != 3:
+                b[4 * (20 - 4) + 1] ^= mask
+        sim.schedule_rf(t, 7, AUDIO_SYNC_ID, bytes(a))
+        sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, bytes(b))
+    for t, key, expected in [(66000, "s", 0), (111000, "S", 1),
+                             (156000, "s", 2), (191000, "s", 2)]:
+        sim.run_until(t)
+        sim.lib.sim_send_uart_char(ord(key))
+        sim.run_until(t + 4000)
+        reports = [line for line in sim.uart_log().splitlines() if "pcm24:" in line]
+        assert reports[-1].endswith(f" spk={expected} req=0"), reports
+        if expected == 0:
+            assert " int=0 " not in reports[-1], reports
+    assert len(reports) == 4
+    print("[PASS] Scenario 9: UART spk=0,1,2,2 with one ordinary hole and two spikes")
+
+
+def test_spikes_next_to_holes():
+    # Pair 8, word 20 de-interleaves between pair 8 w36 and pair 9 w12.
+    # A-only errors at the neighbors leave ordinary holes. Check the same
+    # dropout pattern both with and without a matching spike in A and B.
+    neighbors = {-1: (8, 36), 1: (9, 12), 2: (8, 28), 3: (9, 20), 4: (8, 12)}
+    for holes in [(-1,), (1,), (-1, 1), (1, 2, 3, 4)]:
+        for mask in (0, 0x80, 0x40):
+            sim = FirmwareSim()
+            sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+            for n in range(24):
+                t = 20702 + n * 5000
+                a, b = build_audio_pair(n * 40, 0x20000000 + n * 80000, n * 5 % 8, 0x88,
+                                        lambda i: round(53000 * math.sin(2 * math.pi * 71 * i / 8000)))
+                a, b = bytearray(a), bytearray(b)
+                if n == 8:
+                    a[32 + 4 * 20 + 1] ^= mask
+                    b[4 * (20 - 4) + 1] ^= mask
+                for delta in holes:
+                    frame, w = neighbors[delta]
+                    if n == frame:
+                        assert sample_index(n * 40, n * 5 % 8, w) == sample_index(320, 0, 20) + delta
+                        a[32 + 4 * w + 1] ^= 1
+                sim.schedule_rf(t, 7, AUDIO_SYNC_ID, bytes(a))
+                sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, bytes(b))
+            sim.run_until(140000)
+            sim.lib.sim_send_uart_char(ord('s'))
+            sim.run_until(144000)
+            assert not sim.lib.sim_get_i2s_format_errors()
+            left, right = sim.i2s_samples()
+            # A fixed stop time can fall between left and right interrupts.
+            assert len(left) - len(right) in (0, 1)
+            assert left[:len(right)] == right and max(map(abs, left)) > 52000
+            assert max(abs(x - y) for x, y in zip(left, left[1:])) < 4000, (holes, mask)
+            assert sim.uart_log().strip().endswith(f" spk={int(bool(mask))} req=0"), (holes, mask)
+    print("[PASS] Scenario 10: Spikes bordering holes rejected exactly once, ordinary gaps uncounted")
+
+
+def test_feedback_echo():
+    sim = FirmwareSim()
+    sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+    # Vary token independently of the interleaver phase and feedback table.
+    # A bad CRC on the last header of period 3 must leave the preceding token.
+    tokens = [2, 2, 6, 5, 0, 4, 1, 7, 3, 0]
+    for n in range(16 * len(tokens)):
+        t = 20702 + n * 5000
+        period, slot = divmod(n, 16)
+        a, b = build_audio_pair(n * 40, 0x20000000 + n * 80000, n * 5 % 8, 0x88, lambda i: 0)
+        a = bytearray(a)
+        a[11] = tokens[period]
+        a[8:10] = wis_crc16_air(a, 12).to_bytes(2, "big")
+        if period == 3 and slot == 15:
+            a[11] ^= 1
+        sim.schedule_rf(t, 7, AUDIO_SYNC_ID, bytes(a))
+        sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b)
+        if slot == 15:
+            sim.schedule_rf(t + 4298, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 5))
+    sim.run_until(20000 + 80000 * len(tokens) + 2000)
+    txs = sim.rf_tx_packets()
+    assert [tx["payload"][7] for tx in txs] == [0] + [v << 3 for v in tokens], txs
+    for i, tx in enumerate(txs):
+        assert verify_feedback_packet(tx["payload"])
+        assert 295 <= tx["preamble_us"] - (20000 + 80000 * i) <= 310
+    assert not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 11: Feedback echoes all eight tokens, holds on CRC error and wraps")
+
+
+def test_off_channel():
+    # 07 stays the audio carrier. Each 20 ms, answer the next captured
+    # control carrier. Missed/invalid/late visits must return for A.
+    for fault in ("none", "crc", "rr", "missing", "late", "missing-B"):
+        sim = FirmwareSim()
+        t0 = 20000
+        sim.schedule_rf(t0, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 9))
+        expected = [(t0, 7, 0)]
+        for n in range(64):
+            t = t0 + 702 + 5000 * n
+            a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, 0x77,
+                                    lambda i: round(53000 * math.sin(2*math.pi*71*i/8000)))
+            sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
+            bad = n == 7 and fault != "none"
+            if not (bad and fault == "missing-B"):
+                sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b)
+            if n % 4 == 3:
+                rr = (8 + n) & 15
+                body = bytearray(build_advertisement(7, 3 if bad and fault == "rr" else rr, 9))
+                if bad and fault == "crc":
+                    body[4] ^= 1
+                if not (bad and fault == "missing"):
+                    when = t + (4440 if bad and fault == "late" else 4298)
+                    sim.schedule_rf(when, rr, CTRL_SYNC_ID, bytes(body))
+                if not bad:
+                    expected.append((t + 4298, rr, a[11] << 3))
+        sim.run_until(t0 + 321000)
+        txs = sim.rf_tx_packets()
+        assert len(txs) == len(expected), (fault, len(txs), len(expected))
+        for tx, (t, rr, state) in zip(txs, expected):
+            assert tx["chn"] == code_to_chn(rr) and verify_feedback_packet(tx["payload"])
+            assert 290 <= tx["preamble_us"] - t <= 315
+            assert tx["payload"][7] == state
+        sim.lib.sim_send_uart_char(ord("s"))
+        sim.run_until(t0 + 325000)
+        log = sim.uart_log()
+        assert "ch=0x07" in log and "hop=0 " in log, log
+        assert ("hdr=64/63 " if fault == "missing-B" else "hdr=64/64 ") in log, log
+        assert " stv=0 " in log and " ovr=0 " in log and not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 12: Four carriers, CRC, RR, timeout, late beacon and missing B")
+
+
+def test_background_rssi():
+    from feedback import encode, symbols
+    bank, base = symbols()
+    sim = FirmwareSim()
+    write = sim.lib.sim_write_sram
+    write.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+    write.restype = ctypes.c_int
+    set_level = sim.lib.sim_set_background_rssi
+    set_level.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+    set_level.restype = None
+    levels = bytes(range(0x31, 0x41))
+    forced = bytes(range(0xA1, 0xB1))
+    for code, value in enumerate(levels):
+        set_level(code_to_chn(code), value)
+    t0 = 20000
+    sim.schedule_rf(t0, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 9), rssi=0xEB)
+    for n in range(64):
+        t = t0 + 702 + 5000 * n
+        a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, 0x77, lambda i: 17)
+        sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a, rssi=0xEC)
+        sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b, rssi=0xED)
+        rr = (8 + n) & 15
+        # Beacons are present on codes other than the four we answer.
+        if rr:
+            sim.schedule_rf(t + 4298, rr, CTRL_SYNC_ID, build_advertisement(7, rr, 9), rssi=0xEE)
+    sim.run_until(t0 + 161000)
+    assert write(base + 20, encode(forced), 20) == 0
+    assert write(bank, bytes([1]), 1) == 0
+    updated = bytearray(levels)
+    updated[11] = 0x79
+    set_level(code_to_chn(11), updated[11])
+    sim.run_until(t0 + 241000)
+    assert write(bank, bytes([0]), 1) == 0
+    sim.run_until(t0 + 321000)
+    txs = sim.rf_tx_packets()
+    assert len(txs) == 17, len(txs)
+    for i, tx in enumerate(txs):
+        fb = tx["payload"]
+        assert verify_feedback_packet(fb)
+        assert tx["chn"] == code_to_chn((7 + 4*i) % 16)
+        actual = bytes(fb[(6+c) ^ 3] for c in range(16))
+        expected = bytes(16) if i < 5 else levels if i < 9 else forced if i < 13 else updated
+        assert actual == expected, (i, actual.hex(), expected.hex())
+        assert 290 <= tx["preamble_us"] - t0 - 20000*i <= 315
+    assert not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 13: All 16 background levels in code order, packet RSSI excluded, live scan under SWD override")
+
+
+def test_feedback_pulse():
+    from feedback import pulse_word, symbols
+    _, _, slot = symbols(with_pulse=True)
+    for args in ((0, 1), (16, 1), (7, 0x11), (7, 2)):
+        try:
+            pulse_word(*args)
+        except ValueError:
+            continue
+        raise AssertionError(args)
+    for target in range(1, 16):
+        for flag in (0x00, 0x01, 0x10):
+            sim = FirmwareSim()
+            write = sim.lib.sim_write_sram
+            write.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+            write.restype = ctypes.c_int
+            t0 = 20000
+            sim.schedule_rf(t0, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 9))
+            expected = [(t0, 7, 0, 0)]
+            # Arm at the start of the third sweep. Its target beacon has a
+            # bad CRC. Only the next valid match may carry the pulse.
+            for n in range(80):
+                t = t0 + 702 + 5000*n
+                a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, 0x77, lambda i: 17)
+                sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
+                sim.schedule_rf(t+1004, 7, AUDIO_SYNC_ID, b)
+                rr = (8+n) & 15
+                if not rr:
+                    continue
+                ad = bytearray(build_advertisement(7, rr, 9))
+                pulse = rr == target and n//16 == 3
+                if rr == target and n//16 == 2:
+                    ad[4] ^= 1
+                elif rr%4 == 3 or pulse:
+                    expected.append((t+4298, rr, a[11]<<3, flag if pulse else 0))
+                sim.schedule_rf(t+4298, rr, CTRL_SYNC_ID, bytes(ad))
+            sim.run_until(t0+160500)
+            assert write(slot, pulse_word(target, flag).to_bytes(2, "little"), 2) == 0
+            sim.run_until(t0+401000)
+            txs = sim.rf_tx_packets()
+            assert len(txs) == len(expected), (target, flag, len(txs), len(expected))
+            for tx, (t, rr, state, value) in zip(txs,expected):
+                fb = tx["payload"]
+                assert tx["chn"] == code_to_chn(rr) and 290 <= tx["preamble_us"]-t <= 315
+                assert len(fb)==24 and fb[:4]==bytes(4) and fb[6:8]==bytes([value,state])
+                assert wis_crc16_air(fb,24) == int.from_bytes(fb[20:22],"big")
+            sim.lib.sim_send_uart_char(ord("s"))
+            sim.run_until(t0+405000)
+            log = sim.uart_log()
+            assert "hdr=80/80 " in log and "hop=0 " in log and " stv=0 " in log, log
+            assert not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 14: Single reply on each RR, rejected bad CRC, sham and both flags, no missed audio")
+
+
+
+def test_auto_hop():
+    # 07 suffers short loss, recovers, then remains poor. Ignore one
+    # request, then move to 0B with valid beacons but no further audio.
+    sim = FirmwareSim()
+    sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 9))
+    for n in range(4000):
+        t = 20702 + n * 5000
+        rr = (8 + n) & 15
+        poor = t < 2700000 or t > 4040000
+        if t < 11240000 and not (poor and n % 8 < 3):
+            a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, 0x77, lambda i: 17)
+            sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
+            sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b)
+        if rr % 4 == 3:
+            at = t + 4298
+            cc = 7 if at < 11240000 else 11
+            sim.schedule_rf(at, rr, CTRL_SYNC_ID, build_advertisement(cc, rr, 9))
+
+    sim.run_until(19990000)
+    pulses = []
+    for tx in sim.rf_tx_packets():
+        fb = tx["payload"]
+        if fb[6]:
+            assert fb[6] == 0x10 and wis_crc16_air(fb,24) == int.from_bytes(fb[20:22],"big")
+            pulses.append(tx["preamble_us"])
+    assert len(pulses) == 3, (pulses, sim.uart_log())
+    for us, sec in zip(pulses, (7, 11, 15)):
+        assert sec*1000000 <= us < sec*1000000 + 100000, (pulses, sim.uart_log())
+        assert 290 <= us % 5000 <= 315, pulses
+    sim.lib.sim_send_uart_char(ord('s'))
+    sim.run_until(19994000)
+    log = sim.uart_log()
+    assert "ch=0x0B" in log and "hop=1 " in log and " req=3" in log, log
+    assert not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 15: Recovery, ignored request, silent landing, bounded retries at", pulses, "us")
+
+
+def test_auto_hop_inhibit():
+    # Keep losing audio for four seconds each while muted and under SWD
+    # table override. Only three fresh bad windows on live RSSI may count.
+    from feedback import symbols
+    bank, _ = symbols()
+    sim = FirmwareSim()
+    write = sim.lib.sim_write_sram
+    write.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32]
+    write.restype = ctypes.c_int
+    sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(7, 7, 9))
+    for n in range(2500):
+        t = 20702 + n * 5000
+        if n % 8 >= 3:
+            mode = 0x88 if t < 4350000 else 0x77
+            a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, mode, lambda i: 17)
+            sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
+            sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b)
+        if n % 4 == 3:
+            rr = (8 + n) & 15
+            sim.schedule_rf(t+4298, rr, CTRL_SYNC_ID, build_advertisement(7, rr, 9))
+    sim.run_until(4300000)
+    assert write(bank, bytes([1]), 1) == 0
+    sim.run_until(8300000)
+    assert write(bank, bytes([0]), 1) == 0
+    sim.run_until(12400000)
+    pulses = [tx for tx in sim.rf_tx_packets() if tx["payload"][6]]
+    assert len(pulses) == 1 and pulses[0]["payload"][6] == 0x10, pulses
+    assert 11000000 <= pulses[0]["preamble_us"] < 11100000, pulses
+    assert not sim.lib.sim_get_i2s_format_errors()
+    print("[PASS] Scenario 16: No automatic requests in 0x88 or under SWD table override")
+
+
 def main():
-    test_boot_clocks_and_test_tone()
-    test_quiet_24bit_bass_hop_and_mute()
-    test_real_pluto_capture_fast_handoff_3()
-    test_real_pluto_kick_dropout_24bit()
-    test_rf_pop_and_dropout_immunity()
-    print("\nALL 5 FIRMWARE EMULATION SUITES PASSED.")
+    if not __debug__:
+        sys.exit("Run the simulator with Python assertions enabled")
+    scenarios = (
+        test_boot_clocks_and_test_tone,
+        test_quiet_24bit_bass_hop_and_mute,
+        test_real_pluto_capture_fast_handoff_3,
+        test_real_pluto_kick_dropout_24bit,
+        test_rf_pop_and_dropout_immunity,
+        test_swd_feedback,
+        test_isolated_recovery,
+        test_matching_spikes,
+        test_spike_counter,
+        test_spikes_next_to_holes,
+        test_feedback_echo,
+        test_off_channel,
+        test_background_rssi,
+        test_feedback_pulse,
+        test_auto_hop,
+        test_auto_hop_inhibit,
+    )
+    skipped = 0
+    for scenario in scenarios:
+        try:
+            scenario()
+        except SkipTest as exc:
+            skipped += 1
+            print(f"[SKIP] {exc}")
+    print(f"\nFirmware emulation: {len(scenarios)-skipped} passed, {skipped} skipped.")
 
 
 if __name__ == "__main__":

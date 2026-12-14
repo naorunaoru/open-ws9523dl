@@ -20,8 +20,8 @@
 #define SRAM_BASE_ADDR     0x20000000u
 #define SRAM_SIZE          4096u
 
-#define MAX_RF_RX_QUEUE    512u
-#define MAX_RF_TX_LOG      128u
+#define MAX_RF_RX_QUEUE    20000u  /* Full cooldown scenario, host memory only */
+#define MAX_RF_TX_LOG      2400u
 #define MAX_I2S_SAMPLES    65536u
 #define MAX_UART_LOG       32768u
 
@@ -151,6 +151,7 @@ typedef struct {
     uint8_t  a7137_spi_cmd;
     uint8_t  a7137_spi_subidx;
     uint8_t  a7137_regs[64];
+    uint8_t  background_rssi[256];
     uint8_t  a7137_dasp[8];
     uint16_t a7137_fep;
     uint8_t  a7137_id[4];
@@ -399,6 +400,12 @@ static uint8_t a7137_spi_byte(uint8_t mosi)
         }
         return 0u;
     } else {
+        /* Background ADC is valid after settling, until an incoming sync
+         * latches packet RSSI. Distinct from the 0x1E write threshold. */
+        if (addr == 0x1Eu && g_sim.a7137_state == 1u && g_sim.a7137_active_rx_idx < 0) {
+            if (g_sim.ticks - g_sim.a7137_rx_armed_tick < 140ULL * TICKS_PER_US) return 0u;
+            return g_sim.background_rssi[g_sim.a7137_regs[0x0Eu]];
+        }
         if (addr == 0x05u) {
             if (g_sim.a7137_rx_rd_ptr < g_sim.a7137_rx_wr_ptr) {
                 uint8_t b = g_sim.a7137_rx_fifo[g_sim.a7137_rx_rd_ptr++];
@@ -1479,3 +1486,18 @@ uint32_t sim_get_i2s_format_errors(void) { return g_sim.i2s_format_errors; }
 const int32_t *sim_get_i2s_left(void)    { return g_sim.i2s_left; }
 const int32_t *sim_get_i2s_right(void)   { return g_sim.i2s_right; }
 const uint64_t *sim_get_i2s_left_us(void){ return g_sim.i2s_left_us; }
+
+/* Model a host SWD write while the simulation is between time slices. */
+int sim_write_sram(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    uint32_t off = addr - SRAM_BASE_ADDR;
+    if (off >= SRAM_SIZE || len > SRAM_SIZE - off) return -1;
+    memcpy(g_sim.sram + off, data, len);
+    return 0;
+}
+
+
+void sim_set_background_rssi(uint8_t chn, uint8_t value)
+{
+    g_sim.background_rssi[chn] = value;
+}

@@ -15,7 +15,7 @@
 /* Direct single-pin MMIO aliases (atomic, no port DOUT read-modify-write races) */
 #define PIN_A7137_SCS   P04 /* Pin 35: P0.4 -> A7137 Pin 11 (SCS, active low) */
 #define PIN_I2S_LRCK    P14 /* Pin 47: P1.4 (input, driven by shorted P2.3/PWM3 hardware 8 kHz LRCK) */
-#define PIN_STATUS_LED  P12 /* Pin 45: P1.2 -> Subwoofer status LED */
+#define PIN_STATUS_LED  P12 /* Pin 45: status output, LED2 routing unconfirmed */
 #define PIN_PAIR_KEY    P32 /* Pin  8: P3.2 -> Back-panel pairing button (active low) */
 
 static inline void gpio_set_mode(GPIO_T *port, uint32_t pin, uint32_t mode)
@@ -30,7 +30,6 @@ void board_set_clock_profile(uint8_t profile);
 uint8_t board_get_clock_profile(void);
 uint32_t board_get_hclk_hz(void);
 uint32_t board_get_mclk_hz(void);
-uint16_t board_get_p2_p1_continuity(void);
 
 /* 1.000 MHz (1 us) monotonic 32-bit hardware timestamp from TIMER2 (16 MHz HXT / 16).
  * Call only from the main thread (not from PWMA ISR). */

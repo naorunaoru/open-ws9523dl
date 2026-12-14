@@ -28,33 +28,25 @@ static volatile uint32_t s_stat_valid    = 0u;
 static volatile uint32_t s_stat_interp   = 0u;
 static volatile uint32_t s_stat_starved  = 0u;
 static volatile uint32_t s_stat_overrun  = 0u;
+static volatile uint32_t s_stat_spikes   = 0u;
 static uint32_t          s_stat_reanchor = 0u;
 static int32_t           s_last_lead     = 0;
 
-/* Quarter-wave 24-bit sine table for 62.5 Hz self-test tone (Fs/128, peak = 2,097,152 = -12 dBFS) */
-static const int32_t s_quarter_sine24[33] = {
-          0,  102899,  205550,  307705,  409119,  509548,  608750,  706486,
-     802521,  896623,  988565, 1078126, 1165090, 1249247, 1330395, 1408338,
-    1482889, 1553869, 1621107, 1684443, 1743724, 1798807, 1849561, 1895863,
-    1937603, 1974680, 2007006, 2034504, 2057107, 2074761, 2087424, 2095066,
-    2097152
+/* 62.5 Hz self-test only. Q15 quarter-wave, scaled to a 24-bit peak of 2^21. */
+static const uint16_t s_sine[33] = {
+    0, 1608, 3212, 4808, 6393, 7962, 9512, 11039,
+    12540, 14010, 15447, 16846, 18205, 19520, 20788, 22006,
+    23170, 24279, 25330, 26320, 27246, 28106, 28899, 29622,
+    30274, 30853, 31357, 31786, 32138, 32413, 32610, 32729,
+    32768,
 };
 
 static int32_t next_test_tone_s24(void)
 {
-    uint8_t p = s_tone_phase++ & 0x7Fu; /* 0..127 */
-    uint8_t q = p & 0x1Fu;              /* 0..31 */
-    int32_t v;
-    if (p < 32u) {
-        v = s_quarter_sine24[q];
-    } else if (p < 64u) {
-        v = s_quarter_sine24[32u - q];
-    } else if (p < 96u) {
-        v = -s_quarter_sine24[q];
-    } else {
-        v = -s_quarter_sine24[32u - q];
-    }
-    return v;
+    uint8_t p = s_tone_phase++;
+    uint8_t q = p & 31u;
+    int32_t v = (int32_t)s_sine[(p & 32u) ? 32u - q : q] << 6;
+    return (p & 64u) ? -v : v;
 }
 
 static inline int32_t clamp_s24(int32_t v)
@@ -71,7 +63,7 @@ static inline int32_t clamp_s24(int32_t v)
 /* Overflow-free exact signed (x * k) >> 5 for |x| <= 2^24 and k in 0..31 */
 static inline int32_t scale_q5(int32_t x, int32_t k)
 {
-    return ((x >> 5) * k) + (((x & 31) * k) >> 5);
+    return (x * k) >> 5; /* 24-bit difference times 31 fits in int32_t. */
 }
 
 /* Smooth 32-sample (4.0 ms) linear ramp to 0 across stream stops, re-anchor priming, and >4-sample RF dropouts */
@@ -90,6 +82,34 @@ static int32_t fade_gap_step_isr(void)
     }
     s_last_good_s24 = 0;
     return 0;
+}
+
+/* Up to four holes between two real samples can be bridged. */
+static uint32_t next_real(uint32_t slot)
+{
+    for (uint32_t i = 1u; i <= 5u; i++) {
+        uint32_t next = (slot + i) & AUDIO_RING_MASK;
+        if (s_valid_ring[next]) return next;
+    }
+    return AUDIO_RING_SIZE;
+}
+
+/* Validate before using a sample as an interpolation target, for a
+ * clock slip, or for ordinary playout. A rejected slot stays invalid. */
+static bool usable_sample(uint32_t slot)
+{
+    if (!s_valid_ring[slot]) return false;
+    int32_t x = s_last_good_s24;
+    if ((uint32_t)(s_pcm_ring[slot] - x + 524288) >= 1048576u) {
+        uint32_t next = next_real(slot);
+        if (next != AUDIO_RING_SIZE &&
+            (uint32_t)(s_pcm_ring[next] - x + 131072) < 262144u) {
+            s_valid_ring[slot] = 0u;
+            s_stat_spikes++;
+            return false;
+        }
+    }
+    return true;
 }
 
 static int32_t pop_next_sample24_isr(void)
@@ -117,7 +137,14 @@ static int32_t pop_next_sample24_isr(void)
     uint32_t slot = (uint32_t)p & AUDIO_RING_MASK;
     int32_t s24;
 
-    if (s_valid_ring[slot] != 0u) {
+    if (usable_sample(slot)) {
+        /* Resume only if the next real sample is within interpolation reach.
+         * Otherwise consume the fragment and continue the existing fade. */
+        if (s_missing_run >= 5u && next_real(slot) == AUDIO_RING_SIZE) {
+            s_valid_ring[slot] = 0u;
+            s_stat_starved++;
+            return fade_gap_step_isr();
+        }
         int32_t prev_s24 = s_last_good_s24;
         s24 = s_pcm_ring[slot];
         int8_t slip = s_slip_dir;
@@ -132,7 +159,7 @@ static int32_t pop_next_sample24_isr(void)
                 goto apply_xfade;
             } else {
                 uint32_t next_slot = (uint32_t)(p + 1) & AUDIO_RING_MASK;
-                if (s_valid_ring[next_slot] != 0u) {
+                if (usable_sample(next_slot)) {
                     /* Producer slightly faster over minutes: drop 1 zero-crossing sample */
                     s_valid_ring[slot] = 0u;
                     s24 = s_pcm_ring[next_slot];
@@ -159,7 +186,7 @@ static int32_t pop_next_sample24_isr(void)
         if (s_missing_run <= 4u) {
             for (int32_t k = 1; k <= 4; k++) {
                 uint32_t look = (uint32_t)(p + k) & AUDIO_RING_MASK;
-                if (s_valid_ring[look] != 0u) {
+                if (usable_sample(look)) {
                     found_dist = k;
                     next_s24 = s_pcm_ring[look];
                     break;
@@ -167,11 +194,11 @@ static int32_t pop_next_sample24_isr(void)
             }
         }
         if (found_dist > 0) {
-            /* Division-free 24-bit linear step 1/(found_dist + 1) for found_dist in 1..4 */
+            /* |diff| <= 2^24 - 1 and the largest multiplier is 128, so the signed product fits.
+             * Division-free 24-bit linear step 1/(found_dist + 1) for found_dist in 1..4 */
             static const uint8_t s_recip_q8[5] = {0u, 128u, 85u, 64u, 51u};
             int32_t diff = next_s24 - s_last_good_s24;
-            s24 = s_last_good_s24 + ((diff >> 8) * (int32_t)s_recip_q8[found_dist]) +
-                  (((diff & 0xFF) * (int32_t)s_recip_q8[found_dist]) >> 8);
+            s24 = s_last_good_s24 + ((diff * (int32_t)s_recip_q8[found_dist]) >> 8);
             s_last_good_s24 = s24;
             s_stat_interp++;
         } else {
@@ -182,7 +209,7 @@ static int32_t pop_next_sample24_isr(void)
     }
 
 apply_xfade:
-    s24 = clamp_s24(s24);
+    /* PCM inputs are signed 24-bit. Midpoints and interpolation stay between endpoints. */
     if (s_in_gap != 0u) {
         s_in_gap    = 0u;
         s_fade_from = s_last_out24;
@@ -331,6 +358,18 @@ int32_t audio_i2s_get_play_idx(void)
     return s_play_idx;
 }
 
+/* Good playout includes concealment by interpolation. Once the DAC stops,
+ * played and starved both freeze. Count that deficit only when the protocol
+ * still expects audio. Unsigned subtraction tolerates counter rollover. */
+bool audio_i2s_bad_window(void)
+{
+    static uint32_t previous;
+    uint32_t good = s_stat_played - s_stat_starved;
+    uint32_t delivered = good - previous;
+    previous = good;
+    return delivered <= AUDIO_SAMPLE_RATE_HZ * 9u / 10u && !s_test_tone;
+}
+
 void audio_i2s_get_stats(audio_stats_t *out)
 {
     out->played_samples  = s_stat_played;
@@ -338,6 +377,7 @@ void audio_i2s_get_stats(audio_stats_t *out)
     out->interp_samples  = s_stat_interp;
     out->starved_samples = s_stat_starved;
     out->spi_overruns    = s_stat_overrun;
+    out->spike_rejects   = s_stat_spikes;
     out->reanchors       = s_stat_reanchor;
     out->last_lead       = s_last_lead;
     out->last_out24      = s_last_out24;
