@@ -59,6 +59,8 @@ Once per second the foreground loop measures how many samples reached playout us
 
 Automatic requests use live bank 0 and active mode `0x77`. Startup replies, a pending manual pulse, test tone, a changing destination and a countdown inhibit automatic transmission. Normal pauses do not qualify. If the sub was playing when it moved and the new carrier has beacons but no audio, the shortfall still counts for one escape attempt. Good playout, search or an automatic request clears that exception. If both audio and beacons disappear, the normal 175 ms search timeout applies.
 
+On a silent landing the receiver predicts the next beacon from the carrier of the last checked beacon (RR) and the audio destination (CC). The beacon schedule advances one code every 5 ms, wrapping after 16 codes. For example, an announcement on 03 for destination 0B puts the next two 0B beacons 40 ms and 120 ms after the announcement. If the first is lost, the control window closes 322 µs after its expected start, in time for audio to resume at +702 µs. The receiver can still hear the second beacon before falling back to search.
+
 UART `req` counts automatic replies built since reset, including attempts that might not reach the soundbar. Manual pulses are excluded. Compare with `hop` and `ch` to see whether tuning changed.
 
 ### Receiver test results
@@ -123,7 +125,7 @@ The `pcm24:` field `spk` counts individual samples invalidated by the spike guar
 | `A7137` `2 Mbps` FSK | `P0.4` `SCS`, `P0.5..0.7` `SPI1`, `P4.4` `GIO2` (auto-detected), `XTAL2` `16 MHz` → `XO` | 16 RF channels at `2404.5 + 5*k MHz` (`CHN = 9 + 10*k`); `5 ms` TDMA slots (`Packet A` header + 40 samples + 4-sample repeat; `Packet B` 40 samples rotated + 12-sample repeat) de-interleaved across an `8×8` matrix with row stride `[0, 6, 2, 4, 1, 7, 3, 5]`; 24-byte feedback reply `~300 µs` after a checked control advertisement (`80 ms` per carrier); countdown channel hops at `5*N - 1.5 ms` |
 | `ES7144S` 24-bit I²S | `P4.2/PWM2` `MCLK` (`3.072 MHz`), `P2.3/PWM3` → `P1.4` `LRCK` (`8.000 kHz`), `P1.7/SPICLK0` `BCK` (`1.536 MHz`), `P1.5/MOSI_0` `SD1` | `P2.3` (`Pin 22`) and `P1.4` (`Pin 47`) are tied on the module PCB so `PWM3` drives hardware `LRCK` while `P1.4` stays high-Z input; 32-bit `SPI0` frames shift 24-bit Philips I²S (`((uint32_t)s24 & 0xFFFFFF) << 7`) identically on Left and Right half-frames |
 | Board I/O & SWD | `P1.2` status output, `P3.2` `KEY`, `P3.0/3.1` `UART0`, `P4.6/4.7` `SWD` | `P1.2` toggles at ~2 Hz while unlinked and stays high when linked (8 s timeout). LED2 stayed dark at both levels on the tested board. Its GPIO mapping remains unverified. SWD remains enabled. |
-| Footprint | `8,108 / 8,192` B `APROM`, `2,276 / 4,096` B `SRAM` | `1,820` B available for the stack above `.data` + `.bss` |
+| Footprint | `8,156 / 8,192` B `APROM`, `2,276 / 4,096` B `SRAM` | `1,820` B available for the stack above `.data` + `.bss` |
 
 ## Third-party headers
 

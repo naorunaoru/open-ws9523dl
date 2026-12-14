@@ -25,7 +25,7 @@ and verifies:
  12. Scheduled off-channel replies, invalid or missing beacons and return timing.
  13. Background RSSI across 16 codes with a temporary host override.
  14. Single byte-6 pulses on 01–0F, bad beacon rejection and uninterrupted audio.
- 15. Sustained starvation, recovery, ignored request and a silent landing.
+ 15. Sustained starvation, off-channel countdowns and missing landing beacons.
  16. Inhibit automatic requests in mode 0x88 or under a table override.
 """
 
@@ -932,7 +932,34 @@ def test_feedback_pulse():
 
 
 
-def test_auto_hop():
+def check_silent_windows():
+    # Acquire on RR 07. Sweep the entire nonzero code space, including
+    # wraparound to 01..06 and a same-carrier beacon one full sweep later.
+    for cc in range(1, 16):
+        first = 20000 + (((cc - 7) & 15) or 16) * 5000
+        for resume in (False, True):
+            sim = FirmwareSim()
+            sim.schedule_rf(20000, 7, CTRL_SYNC_ID, build_advertisement(cc, 7, 9))
+            # Drop the first beacon. The next A starts only 702 us later.
+            if resume:
+                a, b = build_audio_pair(0, 0x20000000, 0, 0x77, lambda i: 17)
+                sim.schedule_rf(first + 702, cc, AUDIO_SYNC_ID, a)
+                sim.schedule_rf(first + 1706, cc, AUDIO_SYNC_ID, b)
+                sim.run_until(first + 5000)
+                sim.lib.sim_send_uart_char(ord("s"))
+                sim.run_until(first + 9000)
+                assert "hdr=1/1 " in sim.uart_log(), (cc, sim.uart_log())
+            else:
+                second = first + 80000
+                sim.schedule_rf(second, cc, CTRL_SYNC_ID, build_advertisement(cc, cc, 9))
+                sim.run_until(second + 2000)
+                replies = sim.rf_tx_packets()
+                assert len(replies) == 2, (cc, replies)
+                assert replies[1]["chn"] == code_to_chn(cc)
+                assert 290 <= replies[1]["preamble_us"] - second <= 315, (cc, replies)
+
+
+def exercise_auto_hop(announcement, countdown, miss_first=False):
     # 07 suffers short loss, recovers, then remains poor. Ignore one
     # request, then move to 0B with valid beacons but no further audio.
     sim = FirmwareSim()
@@ -941,14 +968,17 @@ def test_auto_hop():
         t = 20702 + n * 5000
         rr = (8 + n) & 15
         poor = t < 2700000 or t > 4040000
-        if t < 11240000 and not (poor and n % 8 < 3):
+        if t < announcement + countdown * 5000 and not (poor and n % 8 < 3):
             a, b = build_audio_pair(40*n, 0x20000000+n*80000, n*5%8, 0x77, lambda i: 17)
             sim.schedule_rf(t, 7, AUDIO_SYNC_ID, a)
             sim.schedule_rf(t + 1004, 7, AUDIO_SYNC_ID, b)
         if rr % 4 == 3:
             at = t + 4298
-            cc = 7 if at < 11240000 else 11
-            sim.schedule_rf(at, rr, CTRL_SYNC_ID, build_advertisement(cc, rr, 9))
+            cc = 7 if at < announcement else 11
+            ss = 9 | (countdown << 4) if at == announcement else 9
+            if miss_first and at == 11240000:
+                continue
+            sim.schedule_rf(at, rr, CTRL_SYNC_ID, build_advertisement(cc, rr, ss))
 
     sim.run_until(19990000)
     pulses = []
@@ -966,7 +996,19 @@ def test_auto_hop():
     log = sim.uart_log()
     assert "ch=0x0B" in log and "hop=1 " in log and " req=3" in log, log
     assert not sim.lib.sim_get_i2s_format_errors()
-    print("[PASS] Scenario 15: Recovery, ignored request, silent landing, bounded retries at", pulses, "us")
+    # RR 03 at 11.20 s, RR 0B at 11.24 s, then every 80 ms.
+    expected = 11320000 if miss_first else 11240000
+    reply = next(tx for tx in sim.rf_tx_packets() if tx["preamble_us"] >= 11240000)
+    assert reply["chn"] == code_to_chn(11) and 290 <= reply["preamble_us"] - expected <= 315, reply
+    return pulses
+
+
+def test_auto_hop():
+    check_silent_windows()
+    exercise_auto_hop(11240000, 0)  # Immediate announcement on RR 0B.
+    exercise_auto_hop(11200000, 4)  # Countdown on RR 03, 40 ms before RR 0B.
+    exercise_auto_hop(11200000, 4, miss_first=True)
+    print("[PASS] Scenario 15: Recovery, ignored request, silent landings and lost first beacon")
 
 
 def test_auto_hop_inhibit():

@@ -46,6 +46,13 @@ static const uint8_t s_row_phase[8] = {0u, 6u, 2u, 4u, 1u, 7u, 3u, 5u};
  * In Cortex-M0 32-bit word memory, RSSI[0..15] sit contiguously at mem[6..21],
  * which maps to air[(6 + k) ^ 3] = {5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22}! */
 
+/* Times relative to the start of an audio slot, in microseconds. */
+#define SLOT_US        5000u
+#define BEACON_US      4298u
+#define CTRL_CLOSE_US  4620u
+#define SWEEP_US       (16u * SLOT_US)
+#define RF_TIMEOUT_US  175000u
+
 typedef enum {
     TRACK_WAIT_PKT_A = 0,
     TRACK_WAIT_PKT_B = 1,
@@ -315,7 +322,7 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
     /* In an active 5 ms TDMA schedule, Advertisement arrives at t_slot = +4,298 us,
      * so the next 5 ms slot boundary (Audio Header Packet A) begins at T_adv_pre + 702 us
      * = (T_adv_pre - 4298 us) + 5000 us. */
-    uint32_t next_slot_us = t_adv_pre_us + 702u;
+    uint32_t next_slot_us = t_adv_pre_us + (SLOT_US - BEACON_US);
 
     /* Compare CC to the audio carrier across visits and tune
      * only once, including when a visited beacon announces its own code. */
@@ -328,7 +335,7 @@ static bool handle_ctrl8_wtr_low(uint32_t t_wtr_fall_us)
         } else {
             s_hop_pending = true;
             s_hop_code = cc;
-            s_hop_switch_us = t_adv_pre_us + (uint32_t)countdown * 5000u - 1500u;
+            s_hop_switch_us = t_adv_pre_us + (uint32_t)countdown * SLOT_US - 1500u;
         }
     }
     return_to_audio();
@@ -560,7 +567,7 @@ void protocol_poll(void)
     }
 
     /* Fall back to channel scan if > 175 ms (> 2 beacon periods) pass with neither audio nor beacons */
-    if ((now - s_last_rf_ok_us) > 175000u) {
+    if ((now - s_last_rf_ok_us) > RF_TIMEOUT_US) {
         if (s_have_pkt_a) {
             commit_audio_group(s_pkt_a, 0);
             s_have_pkt_a = false;
@@ -601,11 +608,11 @@ void protocol_poll(void)
                      * Visit all 16 codes after B for background RSSI.
                      * Anchor to a recent checked beacon and skip pending hops. */
                     uint32_t dt = s_slot_origin_us - s_last_adv_pre_us;
-                    if (!s_hop_pending && dt < 80000u &&
+                    if (!s_hop_pending && dt < SWEEP_US &&
                         t_pre - s_slot_origin_us - 900u < 250u) {
                         uint32_t rr = s_stats.last_adv_rr + 1u;
-                        while (dt >= 5000u) {
-                            dt -= 5000u;
+                        while (dt >= SLOT_US) {
+                            dt -= SLOT_US;
                             rr++;
                         }
                         rr &= 15u;
@@ -646,10 +653,8 @@ void protocol_poll(void)
             }
         }
 
-        /* Only enter the 2.15..4.62 ms CTRL8 window automatically if Packet A actually arrived
-         * in this slot (so TDMA phase is locked and audio for this slot is done), OR if ~80 ms
-         * have elapsed since the last Advertisement while audio is silent/reacquiring.
-         * Never blind AUDIO208 every 5 ms on missed slots (prevents 180-deg phase aliasing!). */
+        /* With a header we know this slot's phase. Otherwise leave AUDIO208
+         * armed except around the predicted home-carrier beacon. */
         if (s_slot_had_hdr) {
             if ((int32_t)(now - s_slot_origin_us) >= 2150) {
                 a7137_start_rx_ctrl8();
@@ -661,9 +666,19 @@ void protocol_poll(void)
             }
         } else {
             uint32_t since_adv = now - s_last_adv_pre_us;
-            if (since_adv >= 78500u && since_adv < 81200u) {
-                /* Anchor synthetic slot_origin so TRACK_CTRL_WIN closes cleanly at +81.3 ms */
-                s_slot_origin_us = s_last_adv_pre_us + (80000u - 4298u);
+            if (since_adv >= RF_TIMEOUT_US) {
+                return;
+            }
+            /* The last checked beacon can be on a different RR. Each step
+             * is 5 ms. Skip the anchor itself and any elapsed windows.
+             * CTRL closes 4620 - 4298 = 322 us after the beacon. Do not
+             * re-enter it over the next audio preamble at +702 us. */
+            uint32_t target = ((s_stats.tuned_code - s_stats.last_adv_rr) & 15u) * SLOT_US;
+            while (!target || since_adv >= target + (CTRL_CLOSE_US - BEACON_US)) {
+                target += SWEEP_US;
+            }
+            if (since_adv >= target - 1500u) {
+                s_slot_origin_us = s_last_adv_pre_us + target - BEACON_US;
                 a7137_start_rx_ctrl8();
                 s_track_sub = TRACK_CTRL_WIN;
             }
@@ -683,10 +698,10 @@ void protocol_poll(void)
         }
     }
 
-    if ((int32_t)(now - s_slot_origin_us) >= 4620) {
+    if ((int32_t)(now - s_slot_origin_us) >= (int32_t)CTRL_CLOSE_US) {
         /* Switch back to AUDIO208 RX 380 us ahead of the next 5.000 ms Audio Header */
         return_to_audio();
-        enter_track_wait_pkt_a(s_slot_origin_us + 5000u);
+        enter_track_wait_pkt_a(s_slot_origin_us + SLOT_US);
     }
 }
 
